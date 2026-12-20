@@ -217,6 +217,16 @@ func (m *Middleware) Validate() error {
 	return nil
 }
 
+// List of all error codes to track
+var AllErrorCodes = [...]int{
+	// 4xx
+	400, 401, 402, 403, 404, 405, 406, 407, 408, 409,
+	410, 411, 412, 413, 414, 415, 416, 417, 418,
+	421, 422, 423, 424, 425, 426, 428, 429, 431, 451,
+	// 5xx
+	500, 501, 502, 503, 504, 505, 506, 507, 508, 510, 511,
+}
+
 // ServeHTTP handles the HTTP request.
 func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
 	// Add the custom header if configured
@@ -294,12 +304,9 @@ func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		})
 	}
 
-	// Skip middleware if no error codes are specified
+	// Track all 4xx and 5xx codes if no error codes are specified
 	if len(m.ErrorCodes) == 0 {
-		m.logger.Debug("no error codes specified; skipping middleware",
-			zap.String("client_ip", clientIP),
-		)
-		return next.ServeHTTP(w, r)
+		m.ErrorCodes = AllErrorCodes[:]
 	}
 
 	// Record the response from the next handler
