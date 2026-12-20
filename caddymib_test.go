@@ -3,6 +3,7 @@ package caddymib
 import (
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -31,6 +32,10 @@ func TestMiddleware_Provision(t *testing.T) {
 
 	if m.BanDurationMultiplier != 1 {
 		t.Errorf("Expected BanDurationMultiplier to be 1, got %v", m.BanDurationMultiplier)
+	}
+
+	if m.MaxBanDuration != caddy.Duration(24*time.Hour) {
+		t.Errorf("Expected MaxBanDuration to be 24h, got %v", m.BanDuration)
 	}
 
 	if m.BanStatusCode != http.StatusForbidden {
@@ -180,6 +185,7 @@ func TestMiddleware_UnmarshalCaddyfile(t *testing.T) {
 		max_error_count 3
 		ban_duration 5m
 		ban_duration_multiplier 2
+		max_ban_duration 12h
 		whitelist 127.0.0.1
 		custom_response_header "TestHeader"
 		log_request_headers User-Agent
@@ -192,6 +198,7 @@ func TestMiddleware_UnmarshalCaddyfile(t *testing.T) {
 			max_error_count 2
 			ban_duration 10m
 			ban_duration_multiplier 3
+			max_ban_duration 6h
 		}
 	}
 	`)
@@ -215,6 +222,10 @@ func TestMiddleware_UnmarshalCaddyfile(t *testing.T) {
 
 	if m.BanDurationMultiplier != 2 {
 		t.Errorf("Expected ban_duration_multiplier to be 2, got %v", m.BanDurationMultiplier)
+	}
+
+	if m.MaxBanDuration != caddy.Duration(12*time.Hour) {
+		t.Errorf("Expected max_ban_duration to be 12h, got %v", m.BanDuration)
 	}
 
 	if len(m.Whitelist) != 1 || m.Whitelist[0] != "127.0.0.1" {
@@ -269,6 +280,11 @@ func TestMiddleware_UnmarshalCaddyfile(t *testing.T) {
 	if pathConfig.BanDurationMultiplier != 3 {
 		t.Errorf("Expected per_path ban_duration_multiplier to be 3, got %v", pathConfig.BanDurationMultiplier)
 	}
+
+	if pathConfig.MaxBanDuration != caddy.Duration(6*time.Hour) {
+		t.Errorf("Expected per_path max_ban_duration to be 6h, got %v", pathConfig.BanDuration)
+	}
+
 }
 
 func TestMiddleware_ServeHTTP_EmptyCustomHeader(t *testing.T) {
@@ -374,7 +390,7 @@ func TestMiddleware_ErrorCountTimeout(t *testing.T) {
 	})
 
 	// Make 2 errors within the timeout window
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		rec := httptest.NewRecorder()
 		err := m.ServeHTTP(rec, req, next)
 		if err != nil {
@@ -399,7 +415,7 @@ func TestMiddleware_ErrorCountTimeout(t *testing.T) {
 	}
 
 	// Verify error count was reset by checking we can make 2 more errors without ban
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		rec := httptest.NewRecorder()
 		err := m.ServeHTTP(rec, req, next)
 		if err != nil {
@@ -440,7 +456,7 @@ func TestMiddleware_ErrorCountResetOnBanExpiry(t *testing.T) {
 	})
 
 	// Trigger ban with 2 errors
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		rec := httptest.NewRecorder()
 		err := m.ServeHTTP(rec, req, next)
 		if err != nil {
@@ -503,7 +519,7 @@ func TestMiddleware_PerPathErrorCountTimeout(t *testing.T) {
 				ErrorCodes:            []int{404},
 				MaxErrorCount:         2,
 				BanDuration:           caddy.Duration(1 * time.Minute),
-				BanDurationMultiplier: 1, // Add multiplier
+				BanDurationMultiplier: 1,                               // Add multiplier
 				ErrorCountTimeout:     caddy.Duration(1 * time.Second), // Override: 1 second for /api
 			},
 		},
@@ -621,7 +637,7 @@ func TestMiddleware_NoErrorCountTimeout(t *testing.T) {
 	})
 
 	// Make 2 errors
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		rec := httptest.NewRecorder()
 		err := m.ServeHTTP(rec, req, next)
 		if err != nil {
@@ -721,15 +737,13 @@ func TestMiddleware_ConcurrentErrorCounting(t *testing.T) {
 
 	start := make(chan struct{})
 	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range workers {
+		wg.Go(func() {
 			<-start
-			for j := 0; j < perWorker; j++ {
+			for range perWorker {
 				m.trackErrorStatus(clientIP, http.StatusNotFound, path, req)
 			}
-		}()
+		})
 	}
 
 	close(start)
@@ -744,5 +758,78 @@ func TestMiddleware_ConcurrentErrorCounting(t *testing.T) {
 	tracker := val.(errorTracker)
 	if tracker.Count != expected {
 		t.Fatalf("Expected count %d, got %d", expected, tracker.Count)
+	}
+}
+
+func TestMiddleware_StateFilePersistsBansAcrossRestart(t *testing.T) {
+	stateFile := filepath.Join(t.TempDir(), "state.gob")
+	const clientIP = "192.0.2.10"
+
+	configure := func() *Middleware {
+		m := &Middleware{
+			StateFile:     stateFile,
+			ErrorCodes:    []int{http.StatusInternalServerError},
+			MaxErrorCount: 1,
+			BanDuration:   caddy.Duration(time.Hour),
+		}
+		if err := m.Provision(caddy.Context{}); err != nil {
+			t.Fatalf("Provision failed: %v", err)
+		}
+		return m
+	}
+
+	request := func(m *Middleware, next caddyhttp.Handler) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+		req.RemoteAddr = clientIP + ":12345"
+		rec := httptest.NewRecorder()
+		if err := m.ServeHTTP(rec, req, next); err != nil {
+			t.Fatalf("ServeHTTP failed: %v", err)
+		}
+		return rec
+	}
+
+	// First process: an HTTP 500 response reaches the ban threshold.
+	firstProcess := configure()
+	errorHandler := caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
+		w.WriteHeader(http.StatusInternalServerError)
+		return nil
+	})
+	if rec := request(firstProcess, errorHandler); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("first request: expected HTTP %d, got %d",
+			http.StatusInternalServerError, rec.Code)
+	}
+
+	if _, banned := firstProcess.bannedIPs.Load(clientIP); !banned {
+		t.Fatal("expected first process to have banned the client IP")
+	}
+
+	// Simulate a restart by provisioning a new instance with the same state file.
+	restartedProcess := configure()
+
+	if count, ok := restartedProcess.offenseCounts.Load(clientIP); !ok || count.(int) != 1 {
+		t.Fatalf("expected restored offense count 1, got %v (present: %t)", count, ok)
+	}
+
+	expiration, ok := restartedProcess.bannedIPs.Load(clientIP)
+	if !ok {
+		t.Fatal("expected active ban to be restored after restart")
+	}
+	if !expiration.(time.Time).After(time.Now()) {
+		t.Fatalf("restored ban should still be active; expiration: %v", expiration)
+	}
+
+	// The restored ban must reject the request without invoking the next handler.
+	nextCalled := false
+	allowedHandler := caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
+		nextCalled = true
+		return nil
+	})
+	if rec := request(restartedProcess, allowedHandler); rec.Code != http.StatusForbidden {
+		t.Fatalf("after restart: expected HTTP %d for banned IP, got %d",
+			http.StatusForbidden, rec.Code)
+	}
+	if nextCalled {
+		t.Fatal("next handler was called for an IP whose ban should have survived restart")
 	}
 }
