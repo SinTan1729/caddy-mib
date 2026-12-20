@@ -1,4 +1,4 @@
-module github.com/fabriziosalmi/caddy-mib
+module github.com/SinTan1729/caddy-mib
 
 go 1.26.0
 
