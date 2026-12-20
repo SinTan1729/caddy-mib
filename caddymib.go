@@ -398,12 +398,11 @@ func (m *Middleware) appendStateLocked(ip string, ban persistentBan) error {
 	}
 	m.journalRecords++
 
-	// Compact when the journal has at least 64 records and averages four or
-	// more records per tracked IP. Repeated activity from the same IP thus
-	// triggers compaction without rewriting state on every ban.
+	// Compact when the journal averages four or more records per tracked IP.
+	// Repeated activity from the same IP thus triggers compaction without
+	// rewriting state on every ban.
 	trackedIPs := stateCount(&m.offenseCounts)
-	threshold := max(trackedIPs*4, 64)
-	if m.journalRecords >= threshold {
+	if m.journalRecords >= trackedIPs*4 {
 		return m.compactStateLocked()
 	}
 	return nil
