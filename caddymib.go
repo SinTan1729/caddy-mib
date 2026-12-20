@@ -1,10 +1,16 @@
 package caddymib
 
 import (
+	"bytes"
+	"encoding/binary"
+	"encoding/gob"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -39,6 +45,7 @@ type Middleware struct {
 	CIDRBans              []string       `json:"cidr_bans,omitempty"`               // List of CIDRs to ban
 	BanResponseBody       string         `json:"ban_response_body,omitempty"`       // Response body for banned requests
 	BanStatusCode         int            `json:"ban_status_code,omitempty"`         // HTTP status code for banned requests
+	StateFile             string         `json:"state_file,omitempty"`              // Gob file for the latest persistent ban state per IP
 
 	// Per-path configuration
 	PerPathConfig map[string]PathConfig `json:"per_path,omitempty"` // Configuration for specific paths
@@ -47,8 +54,27 @@ type Middleware struct {
 	errorCounts     sync.Map // Tracks errors per IP and path
 	bannedIPs       sync.Map // Tracks banned IPs and their expiration times
 	offenseCounts   sync.Map // Tracks number of times each IP has been banned (for multiplier)
+	stateMu         sync.Mutex
+	journalRecords  int
 	bannedCIDRs     []*net.IPNet
 	whitelistedNets []*net.IPNet
+}
+
+// persistentBan stores only the latest state for an IP. Expiration is kept
+// so an active ban can survive a Caddy restart; expired bans are not history.
+type persistentBan struct {
+	Count     int
+	ExpiresAt time.Time
+}
+
+type journalEntry struct {
+	IP        string
+	Count     int
+	ExpiresAt time.Time
+}
+
+type persistentState struct {
+	Bans map[string]persistentBan
 }
 
 // PathConfig defines per-path configuration.
@@ -187,6 +213,10 @@ func (m *Middleware) Provision(ctx caddy.Context) error {
 		m.bannedCIDRs = append(m.bannedCIDRs, ipNet)
 	}
 
+	if err := m.loadState(); err != nil {
+		return fmt.Errorf("loading caddy mib state from %q: %w", m.StateFile, err)
+	}
+
 	m.logger.Info("caddy mib middleware provisioned",
 		zap.Ints("error_codes", m.ErrorCodes),
 		zap.Int("max_error_count", m.MaxErrorCount),
@@ -201,6 +231,269 @@ func (m *Middleware) Provision(ctx caddy.Context) error {
 
 	go m.cleanupExpiredBans()
 	return nil
+}
+
+// loadState restores the snapshot, then replays the append-only journal.
+func (m *Middleware) loadState() error {
+	if m.StateFile == "" {
+		return nil
+	}
+
+	f, err := os.Open(m.StateFile)
+	if err == nil {
+		var state persistentState
+		decodeErr := gob.NewDecoder(f).Decode(&state)
+		closeErr := f.Close()
+		if decodeErr != nil {
+			return fmt.Errorf("decoding gob state: %w", decodeErr)
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		m.applyPersistentState(state)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	journal, err := os.OpenFile(m.journalPath(), os.O_RDWR, 0600)
+	if err == nil {
+		defer journal.Close()
+		var validOffset int64
+		for {
+			var size uint32
+			if err := binary.Read(journal, binary.BigEndian, &size); err != nil {
+				if err == io.EOF || err == io.ErrUnexpectedEOF {
+					if truncateErr := journal.Truncate(validOffset); truncateErr != nil {
+						return fmt.Errorf("truncating incomplete state journal tail: %w", truncateErr)
+					}
+					break
+				}
+				return fmt.Errorf("reading state journal frame: %w", err)
+			}
+			if size == 0 || size > 1<<20 {
+				return fmt.Errorf("invalid state journal frame size %d", size)
+			}
+			payload := make([]byte, size)
+			if _, err := io.ReadFull(journal, payload); err != nil {
+				if truncateErr := journal.Truncate(validOffset); truncateErr != nil {
+					return fmt.Errorf("truncating incomplete state journal frame: %w", truncateErr)
+				}
+				break
+			}
+			var entry journalEntry
+			if err := gob.NewDecoder(bytes.NewReader(payload)).Decode(&entry); err != nil {
+				return fmt.Errorf("decoding state journal entry: %w", err)
+			}
+			m.applyJournalEntry(entry)
+			m.journalRecords++
+			validOffset, _ = journal.Seek(0, io.SeekCurrent)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	m.logger.Info("restored caddy mib state",
+		zap.Int("tracked_ips", stateCount(&m.offenseCounts)),
+		zap.Int("active_bans", stateCount(&m.bannedIPs)),
+		zap.Int("journal_records", m.journalRecords),
+	)
+	return nil
+}
+
+func (m *Middleware) applyPersistentState(state persistentState) {
+	now := time.Now()
+	for ip, ban := range state.Bans {
+		if ban.Count > 0 {
+			m.offenseCounts.Store(ip, ban.Count)
+		}
+		if ban.ExpiresAt.After(now) {
+			m.bannedIPs.Store(ip, ban.ExpiresAt)
+		}
+	}
+}
+
+func (m *Middleware) applyJournalEntry(entry journalEntry) {
+	if entry.IP == "" || entry.Count <= 0 {
+		return
+	}
+	if current, ok := m.offenseCounts.Load(entry.IP); ok && current.(int) >= entry.Count {
+		return // Snapshot may already include this entry if compaction was interrupted.
+	}
+	m.offenseCounts.Store(entry.IP, entry.Count)
+	if entry.ExpiresAt.After(time.Now()) {
+		m.bannedIPs.Store(entry.IP, entry.ExpiresAt)
+	} else {
+		m.bannedIPs.Delete(entry.IP)
+	}
+}
+
+func (m *Middleware) journalPath() string { return m.StateFile + ".log" }
+
+// stateCount returns the number of entries in a sync.Map.
+func stateCount(values *sync.Map) (count int) {
+	values.Range(func(_, _ any) bool {
+		count++
+		return true
+	})
+	return count
+}
+
+func writeAll(w io.Writer, data []byte) error {
+	for len(data) > 0 {
+		n, err := w.Write(data)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
+// appendStateLocked appends one framed Gob record. stateMu must be held.
+func (m *Middleware) appendStateLocked(ip string, ban persistentBan) error {
+	if m.StateFile == "" {
+		return nil
+	}
+	payload := new(bytes.Buffer)
+	if err := gob.NewEncoder(payload).Encode(journalEntry{IP: ip, Count: ban.Count, ExpiresAt: ban.ExpiresAt}); err != nil {
+		return err
+	}
+	if payload.Len() > 1<<20 {
+		return fmt.Errorf("state journal entry is too large")
+	}
+	if err := os.MkdirAll(filepath.Dir(m.StateFile), 0700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(m.journalPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return err
+	}
+	start, seekErr := f.Seek(0, io.SeekEnd)
+	if seekErr != nil {
+		f.Close()
+		return seekErr
+	}
+	var header [4]byte
+	binary.BigEndian.PutUint32(header[:], uint32(payload.Len()))
+	writeErr := writeAll(f, header[:])
+	if writeErr == nil {
+		writeErr = writeAll(f, payload.Bytes())
+	}
+	if writeErr == nil {
+		writeErr = f.Sync()
+	}
+	if writeErr != nil {
+		_ = f.Truncate(start)
+		_ = f.Sync()
+	}
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	m.journalRecords++
+
+	// Compact when the journal has at least 64 records and averages four or
+	// more records per tracked IP. Repeated activity from the same IP thus
+	// triggers compaction without rewriting state on every ban.
+	trackedIPs := stateCount(&m.offenseCounts)
+	threshold := max(trackedIPs*4, 64)
+	if m.journalRecords >= threshold {
+		return m.compactStateLocked()
+	}
+	return nil
+}
+
+// compactStateLocked writes a fresh snapshot, then truncates the journal.
+// stateMu must be held. Replayed records are monotonic by count, so a crash
+// between the snapshot rename and journal truncation is safe.
+func (m *Middleware) compactStateLocked() error {
+	state := persistentState{Bans: make(map[string]persistentBan)}
+	m.offenseCounts.Range(func(key, value any) bool {
+		ip := key.(string)
+		state.Bans[ip] = persistentBan{Count: value.(int)}
+		return true
+	})
+	m.bannedIPs.Range(func(key, value any) bool {
+		ip := key.(string)
+		ban := state.Bans[ip]
+		ban.ExpiresAt = value.(time.Time)
+		state.Bans[ip] = ban
+		return true
+	})
+
+	dir := filepath.Dir(m.StateFile)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".caddy-mib-state-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := gob.NewEncoder(tmp).Encode(state); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, m.StateFile); err != nil {
+		return err
+	}
+
+	journal, err := os.OpenFile(m.journalPath(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	if err := journal.Sync(); err != nil {
+		journal.Close()
+		return err
+	}
+	if err := journal.Close(); err != nil {
+		return err
+	}
+	m.journalRecords = 0
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
+// recordBan increments the persistent offense counter for an IP and appends
+// its latest state to the journal. Per-path bans share the same IP counter.
+func (m *Middleware) recordBan(ip, _ string, _ string, base time.Duration, multiplier float64) (int, time.Duration, time.Time, error) {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+
+	offenseCount := 1
+	if value, ok := m.offenseCounts.Load(ip); ok {
+		offenseCount = value.(int) + 1
+	}
+	m.offenseCounts.Store(ip, offenseCount)
+	scaledDuration := float64(base) * math.Pow(multiplier, float64(offenseCount))
+	banDuration := 24 * time.Hour
+	if scaledDuration < float64(24*time.Hour) {
+		banDuration = time.Duration(scaledDuration)
+	}
+	expiration := time.Now().Add(banDuration)
+	m.bannedIPs.Store(ip, expiration)
+	return offenseCount, banDuration, expiration, m.appendStateLocked(ip, persistentBan{Count: offenseCount, ExpiresAt: expiration})
 }
 
 // Validate ensures the configuration is valid.
@@ -389,21 +682,12 @@ func (m *Middleware) trackErrorStatus(clientIP string, code int, path string, r 
 		)...)
 
 		if tracker.Count >= m.MaxErrorCount {
-			// Increment offense count for this IP (global path)
-			// Use clientIP as key for global offense tracking
+			// Persist the IP offense counter and latest active-ban expiration.
 			offenseKey := clientIP
-			offenseCount := 1
-			if val, ok := m.offenseCounts.Load(offenseKey); ok {
-				offenseCount = val.(int) + 1
+			offenseCount, banDuration, expiration, persistErr := m.recordBan(clientIP, offenseKey, "", time.Duration(m.BanDuration), m.BanDurationMultiplier)
+			if persistErr != nil {
+				m.logger.Error("failed to persist ban state", zap.Error(persistErr), zap.String("state_file", m.StateFile))
 			}
-			m.offenseCounts.Store(offenseKey, offenseCount)
-
-			// Calculate ban duration with multiplier based on offense count
-			banDuration := min(time.Duration(m.BanDuration)*time.Duration(math.Pow(m.BanDurationMultiplier, float64(offenseCount))),
-				// Cap ban duration at 24 hours
-				24*time.Hour)
-			expiration := time.Now().Add(banDuration)
-			m.bannedIPs.Store(clientIP, expiration)
 			logFields := append(commonFields,
 				zap.Int("error_count", tracker.Count),
 				zap.Int("max_error_count", m.MaxErrorCount),
@@ -453,21 +737,12 @@ func (m *Middleware) trackErrorsForPath(clientIP string, code int, path string, 
 		)...)
 
 		if tracker.Count >= config.MaxErrorCount {
-			// Increment offense count for this IP:path combination
-			// Use composite key for per-path offense tracking
+			// Persist the IP offense counter and latest active-ban expiration.
 			offenseKey := fmt.Sprintf("%s:%s", clientIP, path)
-			offenseCount := 1
-			if val, ok := m.offenseCounts.Load(offenseKey); ok {
-				offenseCount = val.(int) + 1
+			offenseCount, banDuration, expiration, persistErr := m.recordBan(clientIP, offenseKey, path, time.Duration(config.BanDuration), config.BanDurationMultiplier)
+			if persistErr != nil {
+				m.logger.Error("failed to persist ban state", zap.Error(persistErr), zap.String("state_file", m.StateFile))
 			}
-			m.offenseCounts.Store(offenseKey, offenseCount)
-
-			// Calculate ban duration with multiplier based on offense count
-			banDuration := min(time.Duration(config.BanDuration)*time.Duration(math.Pow(config.BanDurationMultiplier, float64(offenseCount))),
-				// Cap ban duration at 24 hours
-				24*time.Hour)
-			expiration := time.Now().Add(banDuration)
-			m.bannedIPs.Store(clientIP, expiration)
 			logFields := append(commonFields,
 				zap.Int("error_count", tracker.Count),
 				zap.Int("max_error_count", config.MaxErrorCount),
@@ -638,6 +913,12 @@ func (m *Middleware) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 					return d.ArgErr()
 				}
 				m.BanResponseBody = d.Val()
+
+			case "state_file":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				m.StateFile = d.Val()
 
 			case "ban_status_code":
 				if !d.NextArg() {

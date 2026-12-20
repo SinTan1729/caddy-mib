@@ -10,6 +10,7 @@
 
 - **Error Code Tracking**: Monitor specific HTTP error codes (e.g., 404, 500).
 - **Configurable Error Limits**: Set max errors per IP before banning.
+- **Persistence**: Bans persist over Caddy reboots.
 - **Flexible Ban Times**: Use human-readable formats (e.g., 5s, 10m, 1h).
 - **Exponential Ban Increase**: Ban duration grows for repeat offenders.
 - **Sliding Window Error Tracking**: Reset error counts after a period of inactivity (optional).
@@ -94,17 +95,18 @@ Here's a comprehensive example showcasing a range of options:
     route {
         caddy_mib {
             error_codes 404 500 401  # Track 404, 500, and 401 errors
+            state_file /var/lib/caddy/caddy-mib.gob
             max_error_count 10 # Allow up to 10 global errors
             ban_duration 5s # Base ban duration of 5 seconds
             ban_duration_multiplier 1.5 # Increase ban duration for repeat offenders
             error_count_timeout 1h # Reset error count after 1 hour of inactivity (optional)
             whitelist 127.0.0.1 ::1 192.168.1.0/24 # Whitelist local IPs and network
-			log_request_headers  User-Agent X-Custom-Header  # Log specified request headers
+            log_request_headers  User-Agent X-Custom-Header  # Log specified request headers
             log_level debug  # Debug log level for this middleware
             ban_response_body "You have been temporarily blocked due to excessive errors. Please try again later." # Custom ban response message
             ban_status_code 429 # Use the 429 Too Many Requests status code
 
-             cidr_bans 10.0.0.0/8  # CIDR to ban
+            cidr_bans 10.0.0.0/8  # CIDR to ban
 			 # Custom response header example
             custom_response_header  "This is a custom message,Another message"
 
@@ -139,6 +141,8 @@ Here's a comprehensive example showcasing a range of options:
   - Specifies a space-separated list of HTTP error codes to be tracked for rate limiting.
   - If not specified, it tracks all `4xx` and `5xx` codes.
   - Example: `error_codes 404 500 401`
+- **`state_file`** _(Optional)_:
+  - Specifies a state file for persisting records across Caddy reboots.
 - **`max_error_count`** _(Required)_:
   - The maximum number of errors allowed from a single IP before initiating a ban.
   - Example: `max_error_count 10`
@@ -346,32 +350,6 @@ Example log messages:
 ```
 
 These log lines provide valuable information on when IPs are banned, which error codes trigger a ban, and when bans expire.
-
----
-
-## Recent Updates
-
-### v1.1.0 (Latest)
-
-**New Features:**
-
-- **Sliding Window Error Tracking**: Added `error_count_timeout` configuration option
-  - Prevents permanent error accumulation
-  - Resets error counts after a period of inactivity
-  - Configurable globally and per-path
-  - Backwards compatible (disabled by default)
-
-**Bug Fixes:**
-
-- Fixed error count cleanup when bans expire
-  - Previously: Only attempted to delete error counts using IP as key
-  - Now: Properly deletes all error counts across all paths for banned IPs
-  - Impact: Error counts are now correctly reset after ban expiration
-
-**Testing:**
-
-- Added 6 comprehensive tests covering new functionality
-- All 16 tests passing with full coverage
 
 ---
 
