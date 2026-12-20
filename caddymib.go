@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,7 +21,7 @@ import (
 )
 
 func init() {
-	caddy.RegisterModule(Middleware{})
+	caddy.RegisterModule(&Middleware{})
 	httpcaddyfile.RegisterHandlerDirective("caddy_mib", parseCaddyfile)
 }
 
@@ -61,9 +62,9 @@ type PathConfig struct {
 
 // errorTracker tracks error counts and timing for sliding window behavior.
 type errorTracker struct {
-	Count         int
-	FirstErrorAt  time.Time
-	LastErrorAt   time.Time
+	Count        int
+	FirstErrorAt time.Time
+	LastErrorAt  time.Time
 }
 
 // incrementErrorTracker atomically increments the error count for a key.
@@ -119,7 +120,7 @@ func (m *Middleware) incrementErrorTracker(key string, timeout time.Duration) er
 }
 
 // CaddyModule returns the Caddy module information.
-func (Middleware) CaddyModule() caddy.ModuleInfo {
+func (*Middleware) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{
 		ID:  "http.handlers.caddy_mib",
 		New: func() caddy.Module { return new(Middleware) },
@@ -220,8 +221,8 @@ func (m *Middleware) Validate() error {
 func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
 	// Add the custom header if configured
 	if m.CustomResponseHeader != "" {
-		headers := strings.Split(m.CustomResponseHeader, ",")
-		for _, header := range headers {
+		headers := strings.SplitSeq(m.CustomResponseHeader, ",")
+		for header := range headers {
 			w.Header().Add("X-Custom-MIB-Info", strings.TrimSpace(header))
 		}
 	}
@@ -284,7 +285,7 @@ func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		m.bannedIPs.Delete(clientIP)
 
 		// Delete all error counts for this IP across all paths
-		m.errorCounts.Range(func(countKey, countValue interface{}) bool {
+		m.errorCounts.Range(func(countKey, countValue any) bool {
 			countKeyStr := countKey.(string)
 			if strings.HasPrefix(countKeyStr, clientIP+":") {
 				m.errorCounts.Delete(countKey)
@@ -371,51 +372,47 @@ func (m *Middleware) trackErrorStatus(clientIP string, code int, path string, r 
 	}
 
 	// Use global configuration
-	for _, errCode := range m.ErrorCodes {
-		if code == errCode {
-			tracker := m.incrementErrorTracker(key, time.Duration(m.ErrorCountTimeout))
-			m.logger.Debug("error count incremented", append(commonFields,
-				zap.Int("current_error_count", tracker.Count),
-				zap.Int("max_error_count", m.MaxErrorCount),
-				zap.Time("first_error_at", tracker.FirstErrorAt),
-				zap.Time("last_error_at", tracker.LastErrorAt),
-			)...)
+	if slices.Contains(m.ErrorCodes, code) {
+		tracker := m.incrementErrorTracker(key, time.Duration(m.ErrorCountTimeout))
+		m.logger.Debug("error count incremented", append(commonFields,
+			zap.Int("current_error_count", tracker.Count),
+			zap.Int("max_error_count", m.MaxErrorCount),
+			zap.Time("first_error_at", tracker.FirstErrorAt),
+			zap.Time("last_error_at", tracker.LastErrorAt),
+		)...)
 
-			if tracker.Count >= m.MaxErrorCount {
-				// Increment offense count for this IP (global path)
-				// Use clientIP as key for global offense tracking
-				offenseKey := clientIP
-				offenseCount := 1
-				if val, ok := m.offenseCounts.Load(offenseKey); ok {
-					offenseCount = val.(int) + 1
-				}
-				m.offenseCounts.Store(offenseKey, offenseCount)
-
-				// Calculate ban duration with multiplier based on offense count
-				banDuration := time.Duration(m.BanDuration) * time.Duration(math.Pow(m.BanDurationMultiplier, float64(offenseCount)))
-				if banDuration > 24*time.Hour { // Cap ban duration at 24 hours
-					banDuration = 24 * time.Hour
-				}
-				expiration := time.Now().Add(banDuration)
-				m.bannedIPs.Store(clientIP, expiration)
-				logFields := append(commonFields,
-					zap.Int("error_count", tracker.Count),
-					zap.Int("max_error_count", m.MaxErrorCount),
-					zap.Int("offense_count", offenseCount),
-					zap.Duration("ban_duration", banDuration),
-					zap.Time("ban_expires", expiration),
-				)
-
-				// Add configured request headers to the log
-				for _, headerName := range m.LogRequestHeaders {
-					if value := r.Header.Get(headerName); value != "" {
-						logFields = append(logFields, zap.String(headerName, value))
-					}
-				}
-
-				m.logger.Info("IP banned", logFields...)
+		if tracker.Count >= m.MaxErrorCount {
+			// Increment offense count for this IP (global path)
+			// Use clientIP as key for global offense tracking
+			offenseKey := clientIP
+			offenseCount := 1
+			if val, ok := m.offenseCounts.Load(offenseKey); ok {
+				offenseCount = val.(int) + 1
 			}
-			break
+			m.offenseCounts.Store(offenseKey, offenseCount)
+
+			// Calculate ban duration with multiplier based on offense count
+			banDuration := min(time.Duration(m.BanDuration)*time.Duration(math.Pow(m.BanDurationMultiplier, float64(offenseCount))),
+				// Cap ban duration at 24 hours
+				24*time.Hour)
+			expiration := time.Now().Add(banDuration)
+			m.bannedIPs.Store(clientIP, expiration)
+			logFields := append(commonFields,
+				zap.Int("error_count", tracker.Count),
+				zap.Int("max_error_count", m.MaxErrorCount),
+				zap.Int("offense_count", offenseCount),
+				zap.Duration("ban_duration", banDuration),
+				zap.Time("ban_expires", expiration),
+			)
+
+			// Add configured request headers to the log
+			for _, headerName := range m.LogRequestHeaders {
+				if value := r.Header.Get(headerName); value != "" {
+					logFields = append(logFields, zap.String(headerName, value))
+				}
+			}
+
+			m.logger.Info("IP banned", logFields...)
 		}
 	}
 }
@@ -433,57 +430,53 @@ func (m *Middleware) trackErrorsForPath(clientIP string, code int, path string, 
 	// Use a composite key for error counts
 	key := fmt.Sprintf("%s:%s", clientIP, path)
 
-	for _, errCode := range config.ErrorCodes {
-		if code == errCode {
-			// Determine which timeout to use (per-path or global)
-			timeout := config.ErrorCountTimeout
-			if timeout == 0 {
-				timeout = m.ErrorCountTimeout
-			}
+	if slices.Contains(config.ErrorCodes, code) {
+		// Determine which timeout to use (per-path or global)
+		timeout := config.ErrorCountTimeout
+		if timeout == 0 {
+			timeout = m.ErrorCountTimeout
+		}
 
-			tracker := m.incrementErrorTracker(key, time.Duration(timeout))
-			m.logger.Debug("error count incremented for path", append(commonFields,
-				zap.Int("current_error_count", tracker.Count),
+		tracker := m.incrementErrorTracker(key, time.Duration(timeout))
+		m.logger.Debug("error count incremented for path", append(commonFields,
+			zap.Int("current_error_count", tracker.Count),
+			zap.Int("max_error_count", config.MaxErrorCount),
+			zap.Time("first_error_at", tracker.FirstErrorAt),
+			zap.Time("last_error_at", tracker.LastErrorAt),
+		)...)
+
+		if tracker.Count >= config.MaxErrorCount {
+			// Increment offense count for this IP:path combination
+			// Use composite key for per-path offense tracking
+			offenseKey := fmt.Sprintf("%s:%s", clientIP, path)
+			offenseCount := 1
+			if val, ok := m.offenseCounts.Load(offenseKey); ok {
+				offenseCount = val.(int) + 1
+			}
+			m.offenseCounts.Store(offenseKey, offenseCount)
+
+			// Calculate ban duration with multiplier based on offense count
+			banDuration := min(time.Duration(config.BanDuration)*time.Duration(math.Pow(config.BanDurationMultiplier, float64(offenseCount))),
+				// Cap ban duration at 24 hours
+				24*time.Hour)
+			expiration := time.Now().Add(banDuration)
+			m.bannedIPs.Store(clientIP, expiration)
+			logFields := append(commonFields,
+				zap.Int("error_count", tracker.Count),
 				zap.Int("max_error_count", config.MaxErrorCount),
-				zap.Time("first_error_at", tracker.FirstErrorAt),
-				zap.Time("last_error_at", tracker.LastErrorAt),
-			)...)
+				zap.Int("offense_count", offenseCount),
+				zap.Duration("ban_duration", banDuration),
+				zap.Time("ban_expires", expiration),
+			)
 
-			if tracker.Count >= config.MaxErrorCount {
-				// Increment offense count for this IP:path combination
-				// Use composite key for per-path offense tracking
-				offenseKey := fmt.Sprintf("%s:%s", clientIP, path)
-				offenseCount := 1
-				if val, ok := m.offenseCounts.Load(offenseKey); ok {
-					offenseCount = val.(int) + 1
+			// Add configured request headers to the log
+			for _, headerName := range m.LogRequestHeaders {
+				if value := r.Header.Get(headerName); value != "" {
+					logFields = append(logFields, zap.String(headerName, value))
 				}
-				m.offenseCounts.Store(offenseKey, offenseCount)
-
-				// Calculate ban duration with multiplier based on offense count
-				banDuration := time.Duration(config.BanDuration) * time.Duration(math.Pow(config.BanDurationMultiplier, float64(offenseCount)))
-				if banDuration > 24*time.Hour { // Cap ban duration at 24 hours
-					banDuration = 24 * time.Hour
-				}
-				expiration := time.Now().Add(banDuration)
-				m.bannedIPs.Store(clientIP, expiration)
-				logFields := append(commonFields,
-					zap.Int("error_count", tracker.Count),
-					zap.Int("max_error_count", config.MaxErrorCount),
-					zap.Int("offense_count", offenseCount),
-					zap.Duration("ban_duration", banDuration),
-					zap.Time("ban_expires", expiration),
-				)
-
-				// Add configured request headers to the log
-				for _, headerName := range m.LogRequestHeaders {
-					if value := r.Header.Get(headerName); value != "" {
-						logFields = append(logFields, zap.String(headerName, value))
-					}
-				}
-
-				m.logger.Info("IP banned for path", logFields...)
 			}
-			break
+
+			m.logger.Info("IP banned for path", logFields...)
 		}
 	}
 }
@@ -513,7 +506,7 @@ func (m *Middleware) cleanupExpiredBans() {
 	for {
 		time.Sleep(time.Second) // Check bans every second
 		now := time.Now()
-		m.bannedIPs.Range(func(key, value interface{}) bool {
+		m.bannedIPs.Range(func(key, value any) bool {
 			if now.After(value.(time.Time)) {
 				clientIP := key.(string)
 				m.logger.Info("cleaned up expired ban",
@@ -523,7 +516,7 @@ func (m *Middleware) cleanupExpiredBans() {
 
 				// Delete all error counts for this IP across all paths
 				// errorCounts keys are in format "IP:path"
-				m.errorCounts.Range(func(countKey, countValue interface{}) bool {
+				m.errorCounts.Range(func(countKey, countValue any) bool {
 					countKeyStr := countKey.(string)
 					// Check if this error count belongs to the banned IP
 					if strings.HasPrefix(countKeyStr, clientIP+":") {
