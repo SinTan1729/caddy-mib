@@ -37,6 +37,7 @@ type Middleware struct {
 	MaxErrorCount         int            `json:"max_error_count,omitempty"`         // Maximum allowed errors before banning
 	BanDuration           caddy.Duration `json:"ban_duration,omitempty"`            // Base duration for banning
 	BanDurationMultiplier float64        `json:"ban_duration_multiplier,omitempty"` // Multiplier for ban duration after each offense
+	MaxBanDuration        caddy.Duration `json:"max_ban_duration,omitempty"`        // Max duration for banning, defaults to 24h
 	ErrorCountTimeout     caddy.Duration `json:"error_count_timeout,omitempty"`     // Time window for counting errors (0 = disabled, errors never expire)
 	Whitelist             []string       `json:"whitelist,omitempty"`               // List of IPs or CIDRs to whitelist
 	CustomResponseHeader  string         `json:"custom_response_header,omitempty"`  // Custom header to add to responses
@@ -83,6 +84,7 @@ type PathConfig struct {
 	MaxErrorCount         int            `json:"max_error_count,omitempty"`         // Maximum allowed errors before banning for this path
 	BanDuration           caddy.Duration `json:"ban_duration,omitempty"`            // Base duration for banning for this path
 	BanDurationMultiplier float64        `json:"ban_duration_multiplier,omitempty"` // Multiplier for ban duration after each offense for this path
+	MaxBanDuration        caddy.Duration `json:"max_ban_duration,omitempty"`        // Max duration for banning for this path
 	ErrorCountTimeout     caddy.Duration `json:"error_count_timeout,omitempty"`     // Time window for counting errors (0 = use global setting)
 }
 
@@ -177,6 +179,9 @@ func (m *Middleware) Provision(ctx caddy.Context) error {
 	}
 	if m.BanDurationMultiplier == 0 {
 		m.BanDurationMultiplier = 1
+	}
+	if m.MaxBanDuration == 0 {
+		m.MaxBanDuration = caddy.Duration(24 * time.Hour)
 	}
 	if m.BanStatusCode == 0 {
 		m.BanStatusCode = http.StatusForbidden // Default to 403
@@ -486,10 +491,7 @@ func (m *Middleware) recordBan(ip, _ string, _ string, base time.Duration, multi
 	}
 	m.offenseCounts.Store(ip, offenseCount)
 	scaledDuration := float64(base) * math.Pow(multiplier, float64(offenseCount))
-	banDuration := 24 * time.Hour
-	if scaledDuration < float64(24*time.Hour) {
-		banDuration = time.Duration(scaledDuration)
-	}
+	banDuration := time.Duration(min(float64(m.MaxBanDuration), scaledDuration))
 	expiration := time.Now().Add(banDuration)
 	m.bannedIPs.Store(ip, expiration)
 	return offenseCount, banDuration, expiration, m.appendStateLocked(ip, persistentBan{Count: offenseCount, ExpiresAt: expiration})
@@ -864,6 +866,16 @@ func (m *Middleware) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				}
 				m.BanDurationMultiplier = multiplier
 
+			case "max_ban_duration":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				dur, err := time.ParseDuration(d.Val())
+				if err != nil {
+					return d.Errf("invalid max_ban_duration: %v", err)
+				}
+				m.MaxBanDuration = caddy.Duration(dur)
+
 			case "error_count_timeout":
 				if !d.NextArg() {
 					return d.ArgErr()
@@ -983,6 +995,16 @@ func (m *Middleware) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 							return d.Errf("invalid ban_duration_multiplier: %s", d.Val())
 						}
 						config.BanDurationMultiplier = multiplier
+
+					case "max_ban_duration":
+						if !d.NextArg() {
+							return d.ArgErr()
+						}
+						dur, err := time.ParseDuration(d.Val())
+						if err != nil {
+							return d.Errf("invalid max_ban_duration: %v", err)
+						}
+						config.MaxBanDuration = caddy.Duration(dur)
 
 					case "error_count_timeout":
 						if !d.NextArg() {

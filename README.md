@@ -99,6 +99,7 @@ Here's a comprehensive example showcasing a range of options:
             max_error_count 10 # Allow up to 10 global errors
             ban_duration 5s # Base ban duration of 5 seconds
             ban_duration_multiplier 1.5 # Increase ban duration for repeat offenders
+            max_ban_duration 24h # Max ban duration of 24 hours
             error_count_timeout 1h # Reset error count after 1 hour of inactivity (optional)
             whitelist 127.0.0.1 ::1 192.168.1.0/24 # Whitelist local IPs and network
             log_request_headers  User-Agent X-Custom-Header  # Log specified request headers
@@ -116,6 +117,7 @@ Here's a comprehensive example showcasing a range of options:
                 max_error_count 5  # Only allow 5 errors before banning
                 ban_duration 10s # Ban duration of 10 seconds
                 ban_duration_multiplier 2 # Exponential increase in /login ban duration
+                max_ban_duration 12h # Max ban duration of 12 hours
                 error_count_timeout 15m # Reset after 15 minutes for /login (optional)
             }
 
@@ -153,6 +155,9 @@ Here's a comprehensive example showcasing a range of options:
   - A floating-point number to exponentially increase the ban duration upon each subsequent offense.
   - Example: `ban_duration_multiplier 1.5`
   - Defaults to `1.0` (no multiplier).
+- **`max_ban_duration`** _(Optional)_:
+  - The maximum duration for which an IP address will be banned. Defaults to 24 hours.
+  - Example: `max_ban_duration 24h` (24 hours), `max_ban_duration 72h` (3 days)
 - **`error_count_timeout`** _(Optional)_:
   - Time window for counting errors. If the time between errors exceeds this duration, the error count resets to 1 (sliding window behavior).
   - Useful for preventing permanent error accumulation and avoiding bans from occasional errors spread over long periods.
