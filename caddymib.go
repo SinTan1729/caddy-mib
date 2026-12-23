@@ -38,6 +38,7 @@ type Middleware struct {
 	BanDuration           caddy.Duration `json:"ban_duration,omitempty"`            // Base duration for banning
 	BanDurationMultiplier float64        `json:"ban_duration_multiplier,omitempty"` // Multiplier for ban duration after each offense
 	MaxBanDuration        caddy.Duration `json:"max_ban_duration,omitempty"`        // Max duration for banning, defaults to 24h
+	CoolDownPeriod        caddy.Duration `json:"cool_down_period,omitempty"`        // Period for removing ban record after last ban was expired, defaults to 72h
 	ErrorCountTimeout     caddy.Duration `json:"error_count_timeout,omitempty"`     // Time window for counting errors (0 = disabled, errors never expire)
 	Whitelist             []string       `json:"whitelist,omitempty"`               // List of IPs or CIDRs to whitelist
 	CustomResponseHeader  string         `json:"custom_response_header,omitempty"`  // Custom header to add to responses
@@ -61,8 +62,9 @@ type Middleware struct {
 	whitelistedNets []*net.IPNet
 }
 
-// persistentBan stores only the latest state for an IP. Expiration is kept
-// so an active ban can survive a Caddy restart; expired bans are not history.
+// persistentBan stores an IP's offense count and the expiration of its most
+// recent ban. The expiration anchors the cooldown period; the offense history
+// is discarded only after that cooldown has elapsed.
 type persistentBan struct {
 	Count     int
 	ExpiresAt time.Time
@@ -183,6 +185,9 @@ func (m *Middleware) Provision(ctx caddy.Context) error {
 	if m.MaxBanDuration == 0 {
 		m.MaxBanDuration = caddy.Duration(24 * time.Hour)
 	}
+	if m.CoolDownPeriod == 0 {
+		m.CoolDownPeriod = caddy.Duration(72 * time.Hour)
+	}
 	if m.BanStatusCode == 0 {
 		m.BanStatusCode = http.StatusForbidden // Default to 403
 	}
@@ -225,7 +230,10 @@ func (m *Middleware) Provision(ctx caddy.Context) error {
 	m.logger.Info("caddy mib middleware provisioned",
 		zap.Ints("error_codes", m.ErrorCodes),
 		zap.Int("max_error_count", m.MaxErrorCount),
+		zap.Duration("error_count_timeout", time.Duration(m.ErrorCountTimeout)),
 		zap.Duration("ban_duration", time.Duration(m.BanDuration)),
+		zap.Duration("max_ban_duration", time.Duration(m.MaxBanDuration)),
+		zap.Duration("cool_down_period", time.Duration(m.CoolDownPeriod)),
 		zap.Strings("whitelist", m.Whitelist),
 		zap.String("custom_response_header", m.CustomResponseHeader),
 		zap.Strings("log_request_headers", m.LogRequestHeaders),
@@ -306,29 +314,38 @@ func (m *Middleware) loadState() error {
 }
 
 func (m *Middleware) applyPersistentState(state persistentState) {
-	now := time.Now()
 	for ip, ban := range state.Bans {
 		if ban.Count > 0 {
 			m.offenseCounts.Store(ip, ban.Count)
 		}
-		if ban.ExpiresAt.After(now) {
+		if !ban.ExpiresAt.IsZero() {
 			m.bannedIPs.Store(ip, ban.ExpiresAt)
 		}
 	}
 }
 
+// applyJournalEntry replays one journal operation. Positive counts update an
+// IP's offense state; a zero count is a deletion tombstone and removes it.
 func (m *Middleware) applyJournalEntry(entry journalEntry) {
-	if entry.IP == "" || entry.Count <= 0 {
+	if entry.IP == "" {
 		return
 	}
-	if current, ok := m.offenseCounts.Load(entry.IP); ok && current.(int) >= entry.Count {
-		return // Snapshot may already include this entry if compaction was interrupted.
+
+	if entry.Count == 0 {
+		m.offenseCounts.Delete(entry.IP)
+		m.bannedIPs.Delete(entry.IP)
+		return
+	}
+
+	// Positive updates are monotonic by offense count. Tombstones are handled
+	// above and remain authoritative in journal order.
+	if current, ok := m.offenseCounts.Load(entry.IP); ok &&
+		current.(int) >= entry.Count {
+		return
 	}
 	m.offenseCounts.Store(entry.IP, entry.Count)
-	if entry.ExpiresAt.After(time.Now()) {
+	if !entry.ExpiresAt.IsZero() {
 		m.bannedIPs.Store(entry.IP, entry.ExpiresAt)
-	} else {
-		m.bannedIPs.Delete(entry.IP)
 	}
 }
 
@@ -357,13 +374,17 @@ func writeAll(w io.Writer, data []byte) error {
 	return nil
 }
 
-// appendStateLocked appends one framed Gob record. stateMu must be held.
-func (m *Middleware) appendStateLocked(ip string, ban persistentBan) error {
+// appendJournalEntryLocked appends and syncs one framed Gob record.
+// stateMu must be held. It deliberately does not trigger compaction, so
+// callers can append a batch of tombstones before compacting once.
+func (m *Middleware) appendJournalEntryLocked(ip string, ban persistentBan) error {
 	if m.StateFile == "" {
 		return nil
 	}
+
 	payload := new(bytes.Buffer)
-	if err := gob.NewEncoder(payload).Encode(journalEntry{IP: ip, Count: ban.Count, ExpiresAt: ban.ExpiresAt}); err != nil {
+	entry := journalEntry{IP: ip, Count: ban.Count, ExpiresAt: ban.ExpiresAt}
+	if err := gob.NewEncoder(payload).Encode(entry); err != nil {
 		return err
 	}
 	if payload.Len() > 1<<20 {
@@ -372,15 +393,17 @@ func (m *Middleware) appendStateLocked(ip string, ban persistentBan) error {
 	if err := os.MkdirAll(filepath.Dir(m.StateFile), 0700); err != nil {
 		return err
 	}
+
 	f, err := os.OpenFile(m.journalPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		return err
 	}
 	start, seekErr := f.Seek(0, io.SeekEnd)
 	if seekErr != nil {
-		f.Close()
+		_ = f.Close()
 		return seekErr
 	}
+
 	var header [4]byte
 	binary.BigEndian.PutUint32(header[:], uint32(payload.Len()))
 	writeErr := writeAll(f, header[:])
@@ -401,21 +424,46 @@ func (m *Middleware) appendStateLocked(ip string, ban persistentBan) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	m.journalRecords++
 
-	// Compact when the journal averages four or more records per tracked IP.
-	// Repeated activity from the same IP thus triggers compaction without
-	// rewriting state on every ban.
-	trackedIPs := stateCount(&m.offenseCounts)
-	if m.journalRecords >= trackedIPs*4 {
+	m.journalRecords++
+	return nil
+}
+
+// appendStateLocked appends the latest state for an IP and compacts when the
+// journal reaches the configured record-to-tracked-IP threshold.
+// stateMu must be held.
+func (m *Middleware) appendStateLocked(ip string, ban persistentBan) error {
+	if m.StateFile == "" {
+		return nil
+	}
+	if err := m.appendJournalEntryLocked(ip, ban); err != nil {
+		return err
+	}
+
+	if m.shouldCompactLocked() {
+		// Persist deletion tombstones before writing a snapshot that omits
+		// those IPs. This keeps replay correct if a crash occurs before the
+		// journal is truncated after the snapshot rename.
+		if _, err := m.cleanupExpiredBansLocked(time.Now()); err != nil {
+			return err
+		}
 		return m.compactStateLocked()
 	}
 	return nil
 }
 
+// shouldCompactLocked reports whether the journal has reached four records
+// per tracked IP. stateMu must be held.
+func (m *Middleware) shouldCompactLocked() bool {
+	trackedIPs := stateCount(&m.offenseCounts)
+	return m.journalRecords >= trackedIPs*4
+}
+
 // compactStateLocked writes a fresh snapshot, then truncates the journal.
-// stateMu must be held. Replayed records are monotonic by count, so a crash
-// between the snapshot rename and journal truncation is safe.
+// stateMu must be held. Deletions are appended as durable tombstones before
+// their entries are removed from memory. Therefore, if a crash occurs after
+// the snapshot rename but before journal truncation, replaying the old journal
+// in order applies those tombstones (and any later updates) to the snapshot.
 func (m *Middleware) compactStateLocked() error {
 	state := persistentState{Bans: make(map[string]persistentBan)}
 	m.offenseCounts.Range(func(key, value any) bool {
@@ -505,6 +553,9 @@ func (m *Middleware) Validate() error {
 	if m.BanDuration <= 0 {
 		return fmt.Errorf("ban_duration must be greater than 0")
 	}
+	if m.CoolDownPeriod <= 0 {
+		return fmt.Errorf("cool_down_period must be greater than 0")
+	}
 	if m.BanStatusCode != http.StatusForbidden && m.BanStatusCode != http.StatusTooManyRequests {
 		return fmt.Errorf("ban_status_code must be 403 (Forbidden) or 429 (Too Many Requests)")
 	}
@@ -583,19 +634,14 @@ func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 			}
 			return nil
 		}
-		m.logger.Info("unbanning IP; ban expired",
+
+		// The ban has ended, but its offense history remains until the
+		// cooldown expires. Reset request-error counters before tracking
+		// this request again.
+		m.logger.Debug("IP ban expired; offense cooldown remains active",
 			zap.String("client_ip", clientIP),
 		)
-		m.bannedIPs.Delete(clientIP)
-
-		// Delete all error counts for this IP across all paths
-		m.errorCounts.Range(func(countKey, countValue any) bool {
-			countKeyStr := countKey.(string)
-			if strings.HasPrefix(countKeyStr, clientIP+":") {
-				m.errorCounts.Delete(countKey)
-			}
-			return true
-		})
+		m.deleteErrorCountsForIP(clientIP)
 	}
 
 	// Track all 4xx and 5xx codes if no error codes are specified
@@ -784,36 +830,77 @@ func extractStatusCodeFromError(err error) int {
 	return 0
 }
 
-// cleanupExpiredBans periodically cleans up expired bans.
-func (m *Middleware) cleanupExpiredBans() {
-	for {
-		time.Sleep(time.Second) // Check bans every second
-		now := time.Now()
-		m.bannedIPs.Range(func(key, value any) bool {
-			if now.After(value.(time.Time)) {
-				clientIP := key.(string)
-				m.logger.Info("cleaned up expired ban",
-					zap.String("client_ip", clientIP),
-				)
-				m.bannedIPs.Delete(key)
+// deleteErrorCountsForIP removes request-error counters for an IP across
+// all paths. These counters are transient and are not persisted.
+func (m *Middleware) deleteErrorCountsForIP(ip string) {
+	prefix := ip + ":"
+	m.errorCounts.Range(func(key, _ any) bool {
+		if strings.HasPrefix(key.(string), prefix) {
+			m.errorCounts.Delete(key)
+		}
+		return true
+	})
+}
 
-				// Delete all error counts for this IP across all paths
-				// errorCounts keys are in format "IP:path"
-				m.errorCounts.Range(func(countKey, countValue any) bool {
-					countKeyStr := countKey.(string)
-					// Check if this error count belongs to the banned IP
-					if strings.HasPrefix(countKeyStr, clientIP+":") {
-						m.errorCounts.Delete(countKey)
-						m.logger.Debug("cleaned up error count for unbanned IP",
-							zap.String("client_ip", clientIP),
-							zap.String("key", countKeyStr),
-						)
-					}
-					return true
-				})
-			}
+// cleanupExpiredBansLocked removes offense histories whose ban expiration
+// plus cooldown has elapsed. It appends each tombstone before deleting the
+// in-memory state, so a failed journal write cannot make a deletion durable
+// only in memory. stateMu must be held.
+func (m *Middleware) cleanupExpiredBansLocked(now time.Time) ([]string, error) {
+	var expired []string
+	cooldown := time.Duration(m.CoolDownPeriod)
+	var cleanupErr error
+
+	m.bannedIPs.Range(func(key, value any) bool {
+		ip := key.(string)
+		expiration := value.(time.Time)
+
+		if now.Before(expiration.Add(cooldown)) {
 			return true
-		})
+		}
+
+		// Persist the deletion before removing the state. If this fails,
+		// leave the maps untouched so a later cleanup pass can retry.
+		if err := m.appendJournalEntryLocked(ip, persistentBan{}); err != nil {
+			cleanupErr = fmt.Errorf("persisting offense-history tombstone for %q: %w", ip, err)
+			return false
+		}
+
+		m.bannedIPs.Delete(ip)
+		m.offenseCounts.Delete(ip)
+		m.deleteErrorCountsForIP(ip)
+		expired = append(expired, ip)
+		return true
+	})
+
+	return expired, cleanupErr
+}
+
+// cleanupExpiredBans periodically removes offense histories after their
+// cooldowns. Each tick performs one locked cleanup pass and, when needed,
+// compacts only after all corresponding deletion tombstones are durable.
+func (m *Middleware) cleanupExpiredBans() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		m.stateMu.Lock()
+		expired, err := m.cleanupExpiredBansLocked(time.Now())
+		if err == nil && m.StateFile != "" && len(expired) > 0 && m.shouldCompactLocked() {
+			err = m.compactStateLocked()
+		}
+		m.stateMu.Unlock()
+
+		for _, ip := range expired {
+			m.logger.Info("offense history removed after cooldown",
+				zap.String("client_ip", ip),
+				zap.Duration("cooldown", time.Duration(m.CoolDownPeriod)),
+			)
+		}
+		if err != nil {
+			m.logger.Error("failed to clean up expired offense history",
+				zap.Error(err))
+		}
 	}
 }
 
@@ -875,6 +962,19 @@ func (m *Middleware) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 					return d.Errf("invalid max_ban_duration: %v", err)
 				}
 				m.MaxBanDuration = caddy.Duration(dur)
+
+			case "cool_down_period":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				dur, err := time.ParseDuration(d.Val())
+				if err != nil {
+					return d.Errf("invalid cool_down_period: %v", err)
+				}
+				if dur <= 0 {
+					return d.Err("cool_down_period must be greater than 0")
+				}
+				m.CoolDownPeriod = caddy.Duration(dur)
 
 			case "error_count_timeout":
 				if !d.NextArg() {
