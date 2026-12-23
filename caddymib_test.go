@@ -73,7 +73,7 @@ func TestMiddleware_ServeHTTP_Ban(t *testing.T) {
 	m := Middleware{
 		ErrorCodes:    []int{500},
 		MaxErrorCount: 1,
-		BanDuration:   caddy.Duration(1 * time.Minute),
+		BanDuration:   caddy.Duration(time.Minute),
 	}
 	ctx := caddy.Context{}
 	m.Provision(ctx)
@@ -163,12 +163,15 @@ func TestMiddleware_ServeHTTP_CustomResponseHeader(t *testing.T) {
 }
 
 func TestMiddleware_CleanupExpiredBans(t *testing.T) {
-	m := Middleware{}
+	m := Middleware{
+		CoolDownPeriod: caddy.Duration(time.Second),
+	}
 	ctx := caddy.Context{}
 	m.Provision(ctx)
 
-	m.bannedIPs.Store("192.168.1.1", time.Now().Add(-1*time.Minute))
+	m.bannedIPs.Store("192.168.1.1", time.Now().Add(-time.Minute))
 
+	time.Sleep(time.Second)
 	go m.cleanupExpiredBans()
 	time.Sleep(2 * time.Second) // Wait for cleanup to run
 
@@ -375,7 +378,7 @@ func TestMiddleware_ErrorCountTimeout(t *testing.T) {
 	m := Middleware{
 		ErrorCodes:        []int{404},
 		MaxErrorCount:     3,
-		BanDuration:       caddy.Duration(1 * time.Minute),
+		BanDuration:       caddy.Duration(time.Minute),
 		ErrorCountTimeout: caddy.Duration(2 * time.Second), // 2 second window
 	}
 	ctx := caddy.Context{}
@@ -440,9 +443,10 @@ func TestMiddleware_ErrorCountTimeout(t *testing.T) {
 // TestMiddleware_ErrorCountResetOnBanExpiry tests that error counts are cleared when ban expires
 func TestMiddleware_ErrorCountResetOnBanExpiry(t *testing.T) {
 	m := Middleware{
-		ErrorCodes:    []int{404},
-		MaxErrorCount: 2,
-		BanDuration:   caddy.Duration(1 * time.Second), // Short ban for testing
+		ErrorCodes:     []int{404},
+		MaxErrorCount:  2,
+		BanDuration:    caddy.Duration(time.Second), // Short ban for testing
+		CoolDownPeriod: caddy.Duration(time.Second),
 	}
 	ctx := caddy.Context{}
 	m.Provision(ctx)
@@ -498,7 +502,7 @@ func TestMiddleware_ErrorCountResetOnBanExpiry(t *testing.T) {
 	}
 
 	// Wait for cleanup goroutine to process the second ban expiry
-	time.Sleep(2 * time.Second)
+	time.Sleep(5 * time.Second)
 
 	// Verify the error counts for path1 were actually deleted
 	key := "192.168.1.1:/path1"
@@ -512,15 +516,15 @@ func TestMiddleware_PerPathErrorCountTimeout(t *testing.T) {
 	m := Middleware{
 		ErrorCodes:        []int{404},
 		MaxErrorCount:     3,
-		BanDuration:       caddy.Duration(1 * time.Minute),
+		BanDuration:       caddy.Duration(time.Minute),
 		ErrorCountTimeout: caddy.Duration(5 * time.Second), // Global: 5 seconds
 		PerPathConfig: map[string]PathConfig{
 			"/api": {
 				ErrorCodes:            []int{404},
 				MaxErrorCount:         2,
-				BanDuration:           caddy.Duration(1 * time.Minute),
-				BanDurationMultiplier: 1,                               // Add multiplier
-				ErrorCountTimeout:     caddy.Duration(1 * time.Second), // Override: 1 second for /api
+				BanDuration:           caddy.Duration(time.Minute),
+				BanDurationMultiplier: 1,                           // Add multiplier
+				ErrorCountTimeout:     caddy.Duration(time.Second), // Override: 1 second for /api
 			},
 		},
 	}
@@ -602,7 +606,7 @@ func TestMiddleware_UnmarshalCaddyfile_WithErrorCountTimeout(t *testing.T) {
 	}
 
 	// Verify global error_count_timeout
-	if m.ErrorCountTimeout != caddy.Duration(1*time.Hour) {
+	if m.ErrorCountTimeout != caddy.Duration(time.Hour) {
 		t.Errorf("Expected error_count_timeout to be 1h, got %v", m.ErrorCountTimeout)
 	}
 
@@ -622,7 +626,7 @@ func TestMiddleware_NoErrorCountTimeout(t *testing.T) {
 	m := Middleware{
 		ErrorCodes:        []int{404},
 		MaxErrorCount:     3,
-		BanDuration:       caddy.Duration(1 * time.Minute),
+		BanDuration:       caddy.Duration(time.Minute),
 		ErrorCountTimeout: 0, // Disabled
 	}
 	ctx := caddy.Context{}
@@ -669,9 +673,10 @@ func TestMiddleware_NoErrorCountTimeout(t *testing.T) {
 // TestMiddleware_CleanupDeletesAllPathsForIP tests the bug fix for cleanup
 func TestMiddleware_CleanupDeletesAllPathsForIP(t *testing.T) {
 	m := Middleware{
-		ErrorCodes:    []int{404},
-		MaxErrorCount: 5, // High enough to allow errors on all paths before ban
-		BanDuration:   caddy.Duration(1 * time.Second),
+		ErrorCodes:     []int{404},
+		MaxErrorCount:  5, // High enough to allow errors on all paths before ban
+		BanDuration:    caddy.Duration(time.Second),
+		CoolDownPeriod: caddy.Duration(time.Second),
 	}
 	ctx := caddy.Context{}
 	m.Provision(ctx)
@@ -695,7 +700,7 @@ func TestMiddleware_CleanupDeletesAllPathsForIP(t *testing.T) {
 	}
 
 	// Manually trigger a ban to test cleanup
-	m.bannedIPs.Store("192.168.1.1", time.Now().Add(1*time.Second))
+	m.bannedIPs.Store("192.168.1.1", time.Now().Add(time.Second))
 
 	// Verify error counts exist for all paths
 	for _, path := range paths {
@@ -706,7 +711,7 @@ func TestMiddleware_CleanupDeletesAllPathsForIP(t *testing.T) {
 	}
 
 	// Wait for ban to expire and cleanup to run
-	time.Sleep(3 * time.Second)
+	time.Sleep(5 * time.Second)
 
 	// Verify all error counts were deleted
 	for _, path := range paths {
@@ -721,7 +726,7 @@ func TestMiddleware_ConcurrentErrorCounting(t *testing.T) {
 	m := Middleware{
 		ErrorCodes:    []int{404},
 		MaxErrorCount: 1000000, // avoid bans during this test
-		BanDuration:   caddy.Duration(1 * time.Minute),
+		BanDuration:   caddy.Duration(time.Minute),
 	}
 	ctx := caddy.Context{}
 	m.Provision(ctx)
