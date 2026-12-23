@@ -100,6 +100,7 @@ Here's a comprehensive example showcasing a range of options:
             ban_duration 5s # Base ban duration of 5 seconds
             ban_duration_multiplier 1.5 # Increase ban duration for repeat offenders
             max_ban_duration 24h # Max ban duration of 24 hours
+            cool_down_period 36h # Cooldown period of 36 hours
             error_count_timeout 1h # Reset error count after 1 hour of inactivity (optional)
             whitelist 127.0.0.1 ::1 192.168.1.0/24 # Whitelist local IPs and network
             log_request_headers  User-Agent X-Custom-Header  # Log specified request headers
@@ -158,6 +159,9 @@ Here's a comprehensive example showcasing a range of options:
 - **`max_ban_duration`** _(Optional)_:
   - The maximum duration for which an IP address will be banned. Defaults to 24 hours.
   - Example: `max_ban_duration 24h` (24 hours), `max_ban_duration 72h` (3 days)
+- **`cool_down_period`** _(Optional)_:
+  - The duration after which bans will be forgotten. This is counted from the moment the last ban expires. Defaults to 72 hours.
+  - Example: `cool_down_period 36h` (36 hours)
 - **`error_count_timeout`** _(Optional)_:
   - Time window for counting errors. If the time between errors exceeds this duration, the error count resets to 1 (sliding window behavior).
   - Useful for preventing permanent error accumulation and avoiding bans from occasional errors spread over long periods.
